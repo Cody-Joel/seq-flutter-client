@@ -1,64 +1,91 @@
+import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
-import 'package:path_provider/path_provider.dart';
 
-void main() => runApp(const MaterialApp(
-      debugShowCheckedModeBanner: false,
-      home: SeqClientShell(),
-    ));
+const String kDefaultSeqdUrl = String.fromEnvironment(
+  'SEQD_URL',
+  defaultValue: 'http://127.0.0.1:8810',
+);
 
-class SeqClientShell extends StatefulWidget {
-  const SeqClientShell({super.key});
-
-  @override
-  State<SeqClientShell> createState() => _SeqClientShellState();
+void main() {
+  runApp(const SeqStationApp());
 }
 
-class _SeqClientShellState extends State<SeqClientShell> {
-  static const String baseUrl = 'http://127.0.0.1:8810';
-  int index = 0;
+class SeqStationApp extends StatefulWidget {
+  const SeqStationApp({super.key});
+
+  @override
+  State<SeqStationApp> createState() => _SeqStationAppState();
+}
+
+class _SeqStationAppState extends State<SeqStationApp> {
+  ThemeMode _themeMode = ThemeMode.dark;
 
   @override
   Widget build(BuildContext context) {
-    final pages = [
-      const SeqClientScreen(baseUrl: baseUrl),
-      const ImportDrawsScreen(baseUrl: baseUrl),
-    ];
-
-    return Scaffold(
-      body: pages[index],
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: index,
-        onDestinationSelected: (i) => setState(() => index = i),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.auto_graph), label: 'Run & Tiers'),
-          NavigationDestination(icon: Icon(Icons.upload_file), label: 'Import Draws'),
-        ],
+    return MaterialApp(
+      title: 'SEQ Station',
+      themeMode: _themeMode,
+      theme: ThemeData(
+        useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF00A88F),
+          brightness: Brightness.light,
+        ),
+      ),
+      darkTheme: ThemeData(
+        useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF00A88F),
+          brightness: Brightness.dark,
+        ),
+      ),
+      home: SeqDashboardPage(
+        themeMode: _themeMode,
+        onToggleTheme: () {
+          setState(() {
+            _themeMode =
+                _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
+          });
+        },
       ),
     );
   }
 }
 
-class SeqClientScreen extends StatefulWidget {
-  const SeqClientScreen({super.key, required this.baseUrl});
+class SeqDashboardPage extends StatefulWidget {
+  const SeqDashboardPage({
+    super.key,
+    required this.themeMode,
+    required this.onToggleTheme,
+  });
 
-  final String baseUrl;
+  final ThemeMode themeMode;
+  final VoidCallback onToggleTheme;
 
   @override
-  State<SeqClientScreen> createState() => _SeqClientScreenState();
+  State<SeqDashboardPage> createState() => _SeqDashboardPageState();
 }
 
-class _SeqClientScreenState extends State<SeqClientScreen> {
-  Map<String, dynamic>? status;
-  Map<String, dynamic>? report;
-  Map<String, dynamic>? telemetry;
-  String? lastExportPath;
-  String jobState = '';
-  bool busy = false;
-  String error = '';
+class _SeqDashboardPageState extends State<SeqDashboardPage> {
+  final http.Client _client = http.Client();
+  final TextEditingController _urlController =
+      TextEditingController(text: kDefaultSeqdUrl);
+
+  int _tabIndex = 0;
+  bool _loading = false;
+  bool _online = false;
+  String? _telemetryRaw;
+  String? _errorText;
+  Map<String, dynamic> _report = {};
+  List<dynamic> _jobs = [];
+
+  double _freq = 0.20;
+  double _recency = 0.15;
+  double _gap = 0.45;
+  double _pair = 0.20;
+  final List> _experimentLog = [];
 
   @override
   void initState() {
@@ -66,342 +93,363 @@ class _SeqClientScreenState extends State<SeqClientScreen> {
     refreshAll();
   }
 
-  Future<void> refreshAll() async {
-    setState(() {
-      busy = true;
-      error = '';
-    });
-    try {
-      final stRes = await http
-          .get(Uri.parse('${widget.baseUrl}/status'))
-          .timeout(const Duration(seconds: 10));
-      final rpRes = await http
-          .get(Uri.parse('${widget.baseUrl}/report'))
-          .timeout(const Duration(seconds: 10));
-
-      Map<String, dynamic>? parsedReport;
-      if (rpRes.statusCode == 200) {
-        parsedReport = jsonDecode(rpRes.body) as Map<String, dynamic>;
-      }
-
-      Map<String, dynamic>? parsedTelem;
-      final rawTelem = rpRes.headers['x-seqd-telemetry'];
-      if (rawTelem != null && rawTelem.isNotEmpty) {
-        try {
-          parsedTelem = jsonDecode(rawTelem) as Map<String, dynamic>;
-        } catch (_) {
-          parsedTelem = null;
-        }
-      }
-
-      if (parsedTelem == null && parsedReport != null) {
-        final tiers = (parsedReport['tiers'] as Map<String, dynamic>?) ?? {};
-        final t100 = (tiers['best_up_to_100'] as List<dynamic>?) ?? [];
-        parsedTelem = {
-          'stale': false,
-          'degraded': t100.length < 100,
-          'tier_100_count': t100.length,
-        };
-      }
-
-      setState(() {
-        status = stRes.statusCode == 200 ? jsonDecode(stRes.body) as Map<String, dynamic> : null;
-        report = parsedReport;
-        telemetry = parsedTelem;
-      });
-    } catch (e) {
-      setState(() => error = e.toString());
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
-  }
-
-  Future<void> runCycleAsync() async {
-    setState(() {
-      busy = true;
-      error = '';
-      jobState = 'submitting...';
-    });
-    try {
-      final submit = await http
-          .post(
-            Uri.parse('${widget.baseUrl}/jobs'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'type': 'run',
-              'payload': {'length': 8, 'runs': 10, 'add_batches': 2, 'seed': 42, 'ai': false},
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
-      if (submit.statusCode != 202) {
-        throw Exception('POST /jobs failed (${submit.statusCode}): ${submit.body}');
-      }
-      final jobId = ((jsonDecode(submit.body) as Map<String, dynamic>)['job']
-          as Map<String, dynamic>)['id'] as String;
-
-      var done = false;
-      for (var i = 0; i < 45; i++) {
-        await Future.delayed(const Duration(seconds: 2));
-        final poll = await http
-            .get(Uri.parse('${widget.baseUrl}/jobs/$jobId'))
-            .timeout(const Duration(seconds: 10));
-        if (poll.statusCode != 200) continue;
-        final job = (jsonDecode(poll.body) as Map<String, dynamic>)['job'] as Map<String, dynamic>;
-        final st = job['status'] as String? ?? '';
-        if (mounted) setState(() => jobState = '$jobId: $st');
-        if (st == 'completed') {
-          done = true;
-          break;
-        }
-        if (st == 'failed') {
-          throw Exception('Job failed: ${job['error']}');
-        }
-      }
-      if (!done) {
-        throw Exception('Timed out waiting for $jobId');
-      }
-      await refreshAll();
-    } catch (e) {
-      setState(() => error = e.toString());
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
-  }
-
-  Future<void> exportCsv() async {
-    setState(() {
-      busy = true;
-      error = '';
-    });
-    try {
-      final res = await http
-          .get(Uri.parse('${widget.baseUrl}/export?scope=tiers&format=csv'))
-          .timeout(const Duration(seconds: 15));
-      if (res.statusCode != 200) {
-        throw Exception('GET /export failed (${res.statusCode})');
-      }
-      final dir = await getApplicationDocumentsDirectory();
-      final cycle = report?['cycle'] ?? 'latest';
-      final file = File('${dir.path}/seq_tiers_cycle_$cycle.csv');
-      await file.writeAsString(res.body);
-      setState(() => lastExportPath = file.path);
-    } catch (e) {
-      setState(() => error = e.toString());
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final tiers = (report?['tiers'] as Map<String, dynamic>?) ?? {};
-    final top10 = (tiers['best_5_10'] as List<dynamic>?) ?? [];
-    final uptime = status?['uptime_sec'] ?? '-';
-    final version = status?['version'] ?? '-';
-    final uniqueMem = report?['memory_unique_count'] ?? '-';
-    final isStale = telemetry?['stale'] == true;
-    final isDegraded = telemetry?['degraded'] == true;
-    final tier100 = telemetry?['tier_100_count'] ?? '-';
-
-    return Scaffold(
-      appBar: AppBar(title: const Text('Seqd v0.5 Flutter Client')),
-      body: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                ElevatedButton(onPressed: busy ? null : runCycleAsync, child: const Text('Run Job (10+2)')),
-                OutlinedButton(onPressed: busy ? null : refreshAll, child: const Text('Refresh Status')),
-                FilledButton.tonal(onPressed: busy ? null : exportCsv, child: const Text('Export CSV')),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text('seqd: $version | uptime: ${uptime}s | unique memory: $uniqueMem'),
-            if (isStale || isDegraded)
-              Container(
-                margin: const EdgeInsets.only(top: 6),
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                decoration: BoxDecoration(
-                  color: Colors.amber.withValues(alpha: 0.18),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  'CAUTION  stale=$isStale  degraded=$isDegraded  tier100=$tier100',
-                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-                ),
-              ),
-            if (jobState.isNotEmpty) Text('Job: $jobState', style: const TextStyle(fontSize: 12)),
-            if (lastExportPath != null)
-              Text('Saved CSV: $lastExportPath', style: const TextStyle(fontSize: 12)),
-            if (error.isNotEmpty)
-              Text('Error: $error', style: const TextStyle(color: Colors.red)),
-            const Divider(),
-            Expanded(
-              child: ListView.builder(
-                itemCount: top10.length,
-                itemBuilder: (_, i) {
-                  final row = top10[i] as Map<String, dynamic>;
-                  final nums = (row['numbers'] as List<dynamic>? ?? []).join('  ');
-                  return ListTile(
-                    dense: true,
-                    title: Text(nums),
-                    subtitle: Text('Score: ${row['score']}'),
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class ImportDrawsScreen extends StatefulWidget {
-  const ImportDrawsScreen({super.key, required this.baseUrl});
-
-  final String baseUrl;
-
-  @override
-  State<ImportDrawsScreen> createState() => _ImportDrawsScreenState();
-}
-
-class _ImportDrawsScreenState extends State<ImportDrawsScreen> {
-  final filenameCtrl = TextEditingController(text: 'past_draws.csv');
-  final contentCtrl = TextEditingController(
-    text: '3,14,22,39,51,67,74,80\n1,9,18,27,44,55,66,79',
-  );
-
-  bool busy = false;
-  String result = '';
-  String error = '';
-
   @override
   void dispose() {
-    filenameCtrl.dispose();
-    contentCtrl.dispose();
+    _client.close();
+    _urlController.dispose();
     super.dispose();
   }
 
-  Future<void> submitImportJob() async {
-    final content = contentCtrl.text.trim();
-    if (content.isEmpty) {
-      setState(() => error = 'Paste at least one 7- or 8-number draw first.');
-      return;
-    }
+  String get _baseUrl {
+    final raw = _urlController.text.trim();
+    if (raw.isEmpty) return kDefaultSeqdUrl;
+    return raw.endsWith('/') ? raw.substring(0, raw.length - 1) : raw;
+  }
 
+  bool get _isDegraded {
+    if (!_online || _errorText != null) return true;
+    final t = (_telemetryRaw ?? '').toLowerCase();
+    return t.contains('stale') || t.contains('degraded') || t.contains('err');
+  }
+
+  Future<void> refreshAll() async {
     setState(() {
-      busy = true;
-      error = '';
-      result = '';
+      _loading = true;
+      _errorText = null;
     });
-
     try {
-      final submit = await http
+      final reportResp = await _client
+          .get(Uri.parse('$_baseUrl/report'))
+          .timeout(const Duration(seconds: 4));
+
+      String? telem;
+      reportResp.headers.forEach((k, v) {
+        if (k.toLowerCase() == 'x-seqd-telemetry') {
+          telem = v;
+        }
+      });
+
+      Map<String, dynamic> parsedReport = {};
+      if (reportResp.statusCode == 200) {
+        final decoded = jsonDecode(reportResp.body);
+        if (decoded is Map<String, dynamic>) {
+          parsedReport = decoded;
+        }
+      } else {
+        throw Exception('GET /report -> HTTP ${reportResp.statusCode}');
+      }
+
+      List<dynamic> parsedJobs = [];
+      try {
+        final jobsResp = await _client
+            .get(Uri.parse('$_baseUrl/jobs'))
+            .timeout(const Duration(seconds: 4));
+        if (jobsResp.statusCode == 200) {
+          final decodedJobs = jsonDecode(jobsResp.body);
+          if (decodedJobs is Map<String, dynamic> && decodedJobs['jobs'] is List) {
+            parsedJobs = decodedJobs['jobs'] as List<dynamic>;
+          } else if (decodedJobs is List) {
+            parsedJobs = decodedJobs;
+          }
+        }
+      } catch (_) {}
+
+      if (!mounted) return;
+      setState(() {
+        _online = true;
+        _telemetryRaw = telem;
+        _report = parsedReport;
+        _jobs = parsedJobs;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _online = false;
+        _errorText = e.toString();
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _loading = false);
+      }
+    }
+  }
+
+  Future<void> _triggerRun() async {
+    setState(() => _loading = true);
+    try {
+      final resp = await _client
           .post(
-            Uri.parse('${widget.baseUrl}/jobs'),
+            Uri.parse('$_baseUrl/run'),
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode({
-              'type': 'import',
-              'payload': {
-                'filename': filenameCtrl.text.trim().isEmpty ? 'past_draws.csv' : filenameCtrl.text.trim(),
-                'content': content,
+              'weights': {
+                'freq': _freq,
+                'recency': _recency,
+                'gap': _gap,
+                'pair': _pair,
               },
             }),
           )
-          .timeout(const Duration(seconds: 15));
-      if (submit.statusCode != 202) {
-        throw Exception('POST /jobs failed (${submit.statusCode}): ${submit.body}');
-      }
-      final jobId = ((jsonDecode(submit.body) as Map<String, dynamic>)['job']
-          as Map<String, dynamic>)['id'] as String;
-
-      Map<String, dynamic>? finalJob;
-      for (var i = 0; i < 30; i++) {
-        await Future.delayed(const Duration(seconds: 1));
-        final poll = await http
-            .get(Uri.parse('${widget.baseUrl}/jobs/$jobId'))
-            .timeout(const Duration(seconds: 10));
-        if (poll.statusCode != 200) continue;
-        final job = (jsonDecode(poll.body) as Map<String, dynamic>)['job'] as Map<String, dynamic>;
-        final st = job['status'] as String? ?? '';
-        if (st == 'completed') {
-          finalJob = job;
-          break;
-        }
-        if (st == 'failed') {
-          throw Exception('Import job failed: ${job['error']}');
-        }
-      }
-      if (finalJob == null) {
-        throw Exception('Timed out waiting for $jobId');
-      }
-      final resMap = (finalJob['result'] as Map<String, dynamic>?) ?? {};
-      setState(() => result = resMap['output']?.toString() ?? jsonEncode(finalJob));
+          .timeout(const Duration(seconds: 10));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('POST /run -> ${resp.statusCode}')),
+      );
+      await refreshAll();
     } catch (e) {
-      setState(() => error = e.toString());
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Run failed: $e')),
+      );
     } finally {
-      if (mounted) setState(() => busy = false);
+      if (mounted) setState(() => _loading = false);
     }
+  }
+
+  void _recordCandidateWeights() {
+    final profile = _report['profile'] is Map<String, dynamic>
+        ? _report['profile'] as Map<String, dynamic>
+        : <String, dynamic>{};
+    final baseOverlap = (profile['backtest_top18_overlap'] as num?)?.toDouble() ?? 0.0;
+    final sum = _freq + _recency + _gap + _pair;
+    final normalizedGap = sum == 0 ? 0.0 : _gap / sum;
+    final projectedOverlap = (baseOverlap * 0.85 + normalizedGap * 0.08).clamp(0.0, 1.0);
+
+    setState(() {
+      _experimentLog.insert(0, {
+        'cycle': _report['cycle'] ?? '-',
+        'freq': _freq.toStringAsFixed(2),
+        'recency': _recency.toStringAsFixed(2),
+        'gap': _gap.toStringAsFixed(2),
+        'pair': _pair.toStringAsFixed(2),
+        'projected_overlap': projectedOverlap.toStringAsFixed(4),
+      });
+    });
   }
 
   @override
   Widget build(BuildContext context) {
+    final pages = [
+      _buildReportTab(),
+      _buildAlgoLabTab(),
+      _buildJobsTab(),
+    ];
+
     return Scaffold(
-      appBar: AppBar(title: const Text('Import Past Draws')),
-      body: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            TextField(
-              controller: filenameCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Filename (.csv, .txt, or .jsonl)',
-                border: OutlineInputBorder(),
-              ),
+      appBar: AppBar(
+        title: const Text('SEQ Station'),
+        actions: [
+          IconButton(
+            tooltip: 'Toggle theme',
+            onPressed: widget.onToggleTheme,
+            icon: Icon(
+              widget.themeMode == ThemeMode.dark
+                  ? Icons.light_mode
+                  : Icons.dark_mode,
             ),
-            const SizedBox(height: 10),
-            Expanded(
-              child: TextField(
-                controller: contentCtrl,
-                maxLines: null,
-                expands: true,
-                textAlignVertical: TextAlignVertical.top,
-                decoration: const InputDecoration(
-                  labelText: 'Draws (7–8 unique numbers from 1–80 per line)',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-            ElevatedButton.icon(
-              onPressed: busy ? null : submitImportJob,
-              icon: const Icon(Icons.cloud_upload),
-              label: Text(busy ? 'Importing...' : 'Queue Import Job'),
-            ),
-            if (error.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text('Error: $error', style: const TextStyle(color: Colors.red)),
-            ],
-            if (result.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(result, style: const TextStyle(fontSize: 12)),
-              ),
-            ],
-          ],
-        ),
+          ),
+          IconButton(
+            tooltip: 'Refresh',
+            onPressed: _loading ? null : refreshAll,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
       ),
+      body: Column(
+        children: [
+          if (_isDegraded)
+            MaterialBanner(
+              backgroundColor: Theme.of(context).colorScheme.errorContainer,
+              content: Text(
+                'CAUTION: ${_online ? "Telemetry degraded" : "Daemon offline"} '
+                '(${_errorText ?? _telemetryRaw ?? "no X-Seqd-Telemetry header"})',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: refreshAll,
+                  child: const Text('RETRY'),
+                ),
+              ],
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _urlController,
+                    decoration: const InputDecoration(
+                      labelText: 'Daemon URL',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: _loading ? null : _triggerRun,
+                  icon: const Icon(Icons.play_arrow),
+                  label: const Text('Run'),
+                ),
+              ],
+            ),
+          ),
+          Expanded(child: pages[_tabIndex]),
+        ],
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tabIndex,
+        onDestinationSelected: (i) => setState(() => _tabIndex = i),
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.analytics), label: 'Report'),
+          NavigationDestination(icon: Icon(Icons.tune), label: 'Algo Lab'),
+          NavigationDestination(icon: Icon(Icons.list_alt), label: 'Jobs'),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildReportTab() {
+    if (_report.isEmpty) {
+      return Center(
+        child: Text(
+          _loading ? 'Loading /report...' : 'No report loaded yet.',
+        ),
+      );
+    }
+    final profile = _report['profile'] is Map<String, dynamic>
+        ? _report['profile'] as Map<String, dynamic>
+        : <String, dynamic>{};
+    final rag = _report['rag_comparison'] is Map<String, dynamic>
+        ? _report['rag_comparison'] as Map<String, dynamic>
+        : <String, dynamic>{};
+
+    return ListView(
+      padding: const EdgeInsets.all(12),
+      children: [
+        Card(
+          child: ListTile(
+            title: Text('State: ${_report['os_sandbox_state'] ?? '-'}'),
+            subtitle: Text(
+              'Cycle: ${_report['cycle'] ?? '-'}  |  '
+              'Unique Memory: ${_report['memory_unique_count'] ?? '-'}  |  '
+              'Uploads: ${_report['uploaded_count'] ?? '-'}',
+            ),
+          ),
+        ),
+        Card(
+          child: ListTile(
+            title: Text('Profile: ${profile['name'] ?? '-'}'),
+            subtitle: Text(
+              'Top-18 Overlap: ${profile['backtest_top18_overlap'] ?? '-'}  |  '
+              'Avg Jaccard: ${rag['avg_max_jaccard'] ?? '-'}',
+            ),
+          ),
+        ),
+        if (_telemetryRaw != null)
+          Card(
+            child: ListTile(
+              title: const Text('X-Seqd-Telemetry'),
+              subtitle: Text(_telemetryRaw!),
+            ),
+          ),
+        const SizedBox(height: 8),
+        const Text('Raw Report JSON', style: TextStyle(fontWeight: FontWeight.bold)),
+        const SizedBox(height: 4),
+        Container(
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: SelectableText(
+            const JsonEncoder.withIndent('  ').convert(_report),
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildAlgoLabTab() {
+    Widget sliderRow(String label, double value, ValueChanged<double> onChanged) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('$label: ${value.toStringAsFixed(2)}'),
+          Slider(value: value, min: 0.0, max: 1.0, onChanged: onChanged),
+        ],
+      );
+    }
+
+    return ListView(
+      padding: const EdgeInsets.all(12),
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Candidate Weight Explorer',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                ),
+                const SizedBox(height: 8),
+                sliderRow('Frequency', _freq, (v) => setState(() => _freq = v)),
+                sliderRow('Recency', _recency, (v) => setState(() => _recency = v)),
+                sliderRow('Gap', _gap, (v) => setState(() => _gap = v)),
+                sliderRow('Pair', _pair, (v) => setState(() => _pair = v)),
+                Row(
+                  children: [
+                    FilledButton(
+                      onPressed: _recordCandidateWeights,
+                      child: const Text('Log Candidate'),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton(
+                      onPressed: _loading ? null : _triggerRun,
+                      child: const Text('Send to /run'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        ..._experimentLog.map(
+          (row) => Card(
+            child: ListTile(
+              title: Text(
+                'f=${row['freq']} r=${row['recency']} g=${row['gap']} p=${row['pair']}',
+              ),
+              subtitle: Text(
+                'cycle=${row['cycle']}  |  projected_overlap=${row['projected_overlap']}',
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildJobsTab() {
+    if (_jobs.isEmpty) {
+      return const Center(child: Text('No jobs returned from /jobs.'));
+    }
+    return ListView.builder(
+      padding: const EdgeInsets.all(12),
+      itemCount: _jobs.length,
+      itemBuilder: (context, index) {
+        final item = _jobs[index];
+        return Card(
+          child: ListTile(
+            title: Text('Job #${index + 1}'),
+            subtitle: Text(jsonEncode(item)),
+          ),
+        );
+      },
     );
   }
 }
