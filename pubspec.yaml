@@ -1,0 +1,13 @@
+name: seq_flutter_client
+description: Flutter client for seqd v0.4.0
+publish_to: "none"
+version: 0.4.0+1
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.2
+  path_provider: ^2.1.4
